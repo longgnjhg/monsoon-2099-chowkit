@@ -3,6 +3,7 @@ import { setup, $, icon } from './menu'
 import { AudioEngine } from './audio'
 import { Input } from './input'
 import { dashCost } from './storm'
+import { lightningEnvelope } from './vfx-math'
 import type { Game } from './game'
 
 const weather = setup()
@@ -16,6 +17,12 @@ const body = $('contents')
 const start = $<HTMLButtonElement>('start')
 type Phase = 'home' | 'loading' | 'active' | 'pause' | 'over'
 let phase: Phase = 'home'
+const setPhase = (next: Phase) => {
+  phase = next
+  document.body.dataset.state =
+    next === 'active' ? 'playing' : next === 'pause' ? 'paused' : next === 'over' ? 'gameover' : 'title'
+}
+setPhase('home')
 let panel = ''
 let pauseAt = 0
 let game: Game | undefined
@@ -172,7 +179,7 @@ function home() {
   audio.end()
   input.disable()
   modal.close()
-  phase = 'home'
+  setPhase('home')
   $('title').hidden = false
   $('hud').hidden = true
   audio.sync(false)
@@ -193,7 +200,7 @@ function pauseMenu() {
 }
 function pause() {
   if (phase !== 'active') return
-  phase = 'pause'
+  setPhase('pause')
   pauseAt = performance.now()
   game?.cancelInputs()
   input.disable()
@@ -202,14 +209,14 @@ function pause() {
 }
 function resume() {
   modal.close()
-  phase = 'active'
+  setPhase('active')
   input.enable()
   audio.sync(false)
   last = performance.now()
 }
 function gameOver() {
   if (!game) return
-  phase = 'over'
+  setPhase('over')
   input.disable()
   audio.end()
   audio.sync(true)
@@ -238,7 +245,7 @@ function prepare() {
 }
 async function begin() {
   if (phase === 'loading') return
-  phase = 'loading'
+  setPhase('loading')
   modal.close()
   audio.end()
   audio.start()
@@ -263,7 +270,7 @@ async function begin() {
     game.reset()
     $('title').hidden = true
     $('hud').hidden = false
-    phase = 'active'
+    setPhase('active')
     last = performance.now()
     nextStorm = weatherTime + 3300
     bolt = -10000
@@ -314,12 +321,14 @@ window.addEventListener(
       e.stopImmediatePropagation()
       resume()
     } else if (
-      e.code === 'Enter' &&
+      (e.code === 'Enter' || e.code === 'Space') &&
       phase === 'home' &&
       !modal.open &&
       document.activeElement === document.body
-    )
+    ) {
+      e.preventDefault()
       begin()
+    }
   },
   true,
 )
@@ -328,9 +337,13 @@ let last = performance.now(),
   nextStorm = 5900,
   bolt = -10000,
   paint = 0
+function scheduleNext() {
+  requestAnimationFrame(animate)
+}
 function animate(now: number) {
-  const dt = Math.max(0, Math.min(0.1, (now - last) / 1000))
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000))
   last = now
+  let drewSoftware = false
   if (!document.hidden && (phase === 'home' || phase === 'active')) {
     weatherTime += dt * 1000
     if (weatherTime > nextStorm) {
@@ -338,21 +351,27 @@ function animate(now: number) {
       nextStorm = weatherTime + 5300 + Math.random() * 11500
       audio.thunder()
     }
-    const t = weatherTime - bolt
-    const light = t < 112 ? 0.55 : t < 178 ? 0 : t < 297 ? 0.82 : Math.max(0, 1 - (t - 297) / 461) * 0.27
-    if (phase === 'active') game?.frame(dt, light)
-    else if (now > paint + 32) {
+    const light = lightningEnvelope(weatherTime - bolt)
+    if (phase === 'active' && game) {
+      game.frame(dt, light)
+      drewSoftware = game.software
+    } else if (now > paint + 32) {
       weather(now, light)
       paint = now
       audio.update(17, 100)
     }
   }
-  requestAnimationFrame(animate)
+  if (drewSoftware && game) game.afterDraw(scheduleNext)
+  else scheduleNext()
 }
-requestAnimationFrame(animate)
-// Keep first paint independent of WebGL startup and shader compilation.
-window.setTimeout(() => {
-  prepare().catch(() => {
-    ready = undefined
-  })
-}, 750)
+scheduleNext()
+// Support direct launch via ?autostart=1, otherwise pre-warm WebGL lazily.
+if (new URLSearchParams(location.search).get('autostart') === '1') {
+  begin()
+} else {
+  window.setTimeout(() => {
+    prepare().catch(() => {
+      ready = undefined
+    })
+  }, 750)
+}

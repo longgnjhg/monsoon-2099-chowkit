@@ -182,6 +182,15 @@ button:disabled {
   transform: translateY(-50%);
   width: min(43.2vw, 75vh, 810px);
 }
+#home h1 {
+  animation: title-slide 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+#home nav button:nth-child(1) {
+  animation: nav-slide 0.45s 0.08s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+#home nav button:nth-child(2) {
+  animation: nav-slide 0.45s 0.16s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
 h1 {
   line-height: 1;
   margin: 0;
@@ -213,6 +222,13 @@ nav button {
   padding-left: 8.2%;
   gap: 1em;
 }
+nav button:hover,
+nav button:focus-visible {
+  transform: translateX(6px);
+}
+nav button:active {
+  transform: translateX(4px) scale(0.98);
+}
 nav i {
   font-size: 1.05em;
 }
@@ -237,6 +253,12 @@ nav i {
   opacity: 0.4;
   width: 26px;
   height: 38%;
+  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.18s;
+}
+.primary:hover b,
+.primary:focus-visible b {
+  transform: skew(-23deg) translateX(4px);
+  opacity: 0.65;
 }
 .primary:hover,
 .primary:focus-visible {
@@ -276,6 +298,9 @@ dialog {
   box-shadow: 0 10px 100px #0008;
   overflow: auto;
   max-height: 92dvh;
+}
+dialog[open] {
+  animation: modal-pop 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 dialog::backdrop {
   backdrop-filter: blur(6px);
@@ -452,8 +477,9 @@ p {
   inset: 50% auto auto 50%;
   width: clamp(110px, 19vmin, 186px);
   aspect-ratio: 1;
-  transform: translate(-50%, -50%);
+  transform: translate(-50%, -50%) scale(0.95);
   color: var(--pink);
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), color 0.12s ease-out;
 }
 #arc {
   position: absolute;
@@ -470,6 +496,7 @@ p {
 }
 #threat.hot {
   color: var(--gold);
+  transform: translate(-50%, -50%) scale(1.06);
 }
 #counter {
   position: absolute;
@@ -540,6 +567,7 @@ p {
   background: var(--pink);
   height: 100%;
   transform-origin: left center;
+  transition: transform 0.08s ease-out;
 }
 #stamina {
   position: relative;
@@ -569,7 +597,11 @@ p {
   letter-spacing: 0;
 }
 #weapon strong {
+  display: inline-block;
   font-size: clamp(40px, 6vh, 72px);
+}
+#mag.pop {
+  animation: ammo-pop 0.16s cubic-bezier(0.16, 1, 0.3, 1);
 }
 #weapon span {
   font: 500 21px var(--mono);
@@ -583,11 +615,15 @@ p {
   justify-content: flex-end;
   gap: 6px;
 }
+#slots kbd {
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.12s, color 0.12s, border-color 0.12s;
+}
 #slots kbd.active {
   color: #051415;
   text-shadow: none;
   background: var(--ice);
   border-color: var(--ice);
+  transform: translateY(-2px) scale(1.06);
 }
 #aim,
 #message,
@@ -610,7 +646,7 @@ p {
 }
 #aim span {
   position: absolute;
-  inset: -14px;
+  inset: calc(-14px - var(--spread, 0px));
   background:
     linear-gradient(white, white) 0 50%/8px 2px,
     linear-gradient(white, white) 100% 50%/8px 2px,
@@ -621,13 +657,27 @@ p {
 }
 #aim.hit span {
   transform: rotate(45deg) scale(1.32);
-  filter: drop-shadow(0 0 1px #020815) drop-shadow(0 0 3px var(--pink));
+  filter: drop-shadow(0 0 1px #020815) drop-shadow(0 0 4px var(--pink));
+}
+#aim.crit span {
+  transform: rotate(45deg) scale(1.56);
+  background:
+    linear-gradient(var(--gold), var(--gold)) 0 50%/9px 2.5px,
+    linear-gradient(var(--gold), var(--gold)) 100% 50%/9px 2.5px,
+    linear-gradient(var(--gold), var(--gold)) 50% 0/2.5px 9px,
+    linear-gradient(var(--gold), var(--gold)) 50% 100%/2.5px 9px;
+  background-repeat: no-repeat;
+  filter: drop-shadow(0 0 2px #020815) drop-shadow(0 0 8px var(--gold));
 }
 #message {
   top: 24%;
   font: 400 clamp(28px, 5vh, 64px) var(--title);
   transform: translate(-50%, -50%) skew(-6deg);
   letter-spacing: 0.05em;
+  transition: opacity 0.14s ease-out;
+}
+#message.pop {
+  animation: banner-pop 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 #pickup,
 #weaponAction,
@@ -642,8 +692,22 @@ p {
   background: #020916b8;
   padding: 5px 10px;
 }
+#pickup.pop {
+  animation: toast-rise 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
 #weaponAction {
   top: 59%;
+}
+#weaponAction.reloading::after {
+  content: '';
+  display: block;
+  margin: 6px auto 0;
+  width: 96px;
+  height: 3px;
+  background: linear-gradient(90deg, var(--ice), #fff);
+  transform-origin: left center;
+  transform: scaleX(var(--reload-progress, 0));
+  box-shadow: 0 0 8px #4df5ff88;
 }
 #hint {
   top: auto;
@@ -913,10 +977,10 @@ p {
   opacity: .38;
 }
 #hud.evading {
-  box-shadow: inset 0 0 10vmin #36aaff52;
+  box-shadow: inset 0 0 13vmin #4df5ff66, inset 0 0 4vmin #ffffff38;
 }
 #aim span {
-  transition: transform .085s ease-out;
+  transition: transform .075s ease-out;
 }
 #message {
   top: 15%;
@@ -1029,5 +1093,81 @@ p {
   #pickup {
     top: 36%;
     font-size: 11px;
+  }
+}
+@keyframes title-slide {
+  from {
+    opacity: 0;
+    transform: translateX(-22px) skewX(-7deg);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) skewX(-7deg);
+  }
+}
+@keyframes nav-slide {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes banner-pop {
+  0% {
+    transform: translate(-50%, -50%) skew(-6deg) scale(1.24);
+  }
+  100% {
+    transform: translate(-50%, -50%) skew(-6deg) scale(1);
+  }
+}
+@keyframes toast-rise {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 10px));
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%);
+  }
+}
+@keyframes ammo-pop {
+  0% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  button,
+  .primary b,
+  #aim span,
+  #threat,
+  #fill,
+  #sprint,
+  #slots kbd,
+  #message {
+    transition: none !important;
+  }
+  #home h1,
+  #home nav button,
+  dialog[open],
+  #message.pop,
+  #pickup.pop,
+  #mag.pop {
+    animation: none !important;
   }
 }

@@ -14,6 +14,8 @@ import {
   dashCost, dashBuffer, rescueRadius, sprintThreshold,
 } from './storm'
 import { StormEffects } from './storm-effects'
+import { computePostFxState } from './vfx-math'
+import { collapsePose, dampAngle, shotgunPumpPhase } from './anim-math'
 
 const guns = [
   { name: 'Tactical Pulse Rifle', size: 30, cooldown: 0.112, reload: 1.34, damage: 37 },
@@ -67,11 +69,22 @@ export class Game {
   private switching = 0
   private hurt = 0
   private hitmark = 0
+  private critmark = 0
+  private stepRipple = 0
   private streak = 0
   private lastKill = 0
   private message = 0
   private loot = 0
   private priority = 0
+  private strafe = 0
+  private moveForward = 1
+  private dashLocalX = 0
+  private dashLocalZ = -1
+  private spread = 0
+  private lastYaw = 0
+  private lastPitch = 0
+  private yawRate = 0
+  private pitchRate = 0
   private flash = false
   private done = false
   wave = 0
@@ -119,29 +132,44 @@ export class Game {
     this.knockback.setScalar(0)
     this.input.yaw = 0
     this.input.pitch = this.view.shoulder ? -.068 : -.041
+    this.lastYaw = this.input.yaw
+    this.lastPitch = this.input.pitch
+    this.yawRate = this.pitchRate = this.strafe = this.spread = 0
+    this.moveForward = 1
+    this.dashLocalX = 0
+    this.dashLocalZ = -1
     this.done = false
     this.flash = false
     this.horde.list = []
     this.fx.clear()
+    this.g.clearRipples()
     this.hp = 100
     this.stamina = 1
     this.slot = 0
     this.mag = [30, 8, 1]
     this.reserve = [120, 32, 3]
     this.wave = this.kills = this.nextWave = this.streak = this.cooldown = this.reloading = this.switching = 0
-    this.timer = this.hurt = this.hitmark = this.loot = this.priority = this.bob = 0
+    this.timer = this.hurt = this.hitmark = this.critmark = this.stepRipple = this.loot = this.priority = this.bob = 0
     this.newWave()
+  }
+  private triggerAnim(id: string) {
+    const el = $(id)
+    el.classList.remove('pop')
+    void el.offsetWidth
+    el.classList.add('pop')
   }
   private announce(text: string, duration = 1.45, color = 'white') {
     this.message = duration
     $('message').textContent = text
     $('message').style.color = color
+    this.triggerAnim('message')
   }
   private reward(text: string, urgent = false) {
     if (this.priority && !urgent) return
     if (urgent) this.priority = 1.2
     this.loot = 1.92
     $('pickup').textContent = text
+    this.triggerAnim('pickup')
     this.audio.reward()
   }
   private newWave() {
@@ -154,7 +182,10 @@ export class Game {
     this.remaining = 5 + this.wave * 2
     this.nextEnemy = 1.8
     if (this.wave === 1) {
-      this.horde.list.push(spawn(0, 9.3), spawn(2.7, 5.7), spawn(-1.37, 4.9))
+      for (const e of [spawn(0, 9.3), spawn(2.7, 5.7), spawn(-1.37, 4.9)]) {
+        e.spawnAge = 0.6
+        this.horde.list.push(e)
+      }
       this.remaining -= 3
     } else {
       this.reserve[0] += 36
@@ -214,9 +245,13 @@ export class Game {
     this.direction(this.dashDir)
     if (this.dashDir.lengthSq() < .02) this.dashDir.set(0, 0, 1).applyAxisAngle(T.Object3D.DEFAULT_UP, this.input.yaw)
     this.dashDir.normalize()
+    const cy = Math.cos(-this.input.yaw), sy = Math.sin(-this.input.yaw)
+    this.dashLocalX = this.dashDir.x * cy - this.dashDir.z * sy
+    this.dashLocalZ = this.dashDir.x * sy + this.dashDir.z * cy
     this.evade = .34
     this.dashWait = .86
     this.stamina -= dashCost
+    this.fx.dodgeWake(this.position, this.dashDir)
     this.audio.dodge()
     const target = nextThreat(this.horde.list)
     if (target && canCounter(target.attack)) {
@@ -228,13 +263,14 @@ export class Game {
   }
   private discharge(center: T.Vector3, radius: number, primary?: Enemy) {
     this.storm.strike(center, radius)
+    this.fx.impact(center, 'kilat')
     this.audio.kilat()
-    this.view.kick(.54)
+    this.view.kick(.58)
     this.freeze = .075
     for (const enemy of this.horde.list) {
       if (enemy.dead || from(enemy.pos, center) > radius) continue
       this.storm.arc(enemy.torso)
-      this.fx.burst(enemy.torso, 0x39dcff, 10, 5)
+      this.fx.burst(enemy.torso, 0x39dcff, 12, 5.4)
       enemy.attack = .56
       enemy.hit = .78
       enemy.impulse.subVectors(enemy.pos, center).setY(0).normalize().multiplyScalar(13)
@@ -272,6 +308,10 @@ export class Game {
   private move(dt: number) {
     const { input: a, position: p } = this
     a.turn(dt)
+    const right = Number(a.keys.has('KeyD')) - Number(a.keys.has('KeyA')) + a.stick.x
+    const fwd = Number(a.keys.has('KeyW')) - Number(a.keys.has('KeyS')) - a.stick.y
+    this.strafe = T.MathUtils.clamp(right, -1, 1)
+    this.moveForward = T.MathUtils.clamp(fwd, -1, 1)
     this.direction(motion)
     const moving = motion.lengthSq() > .02
     this.sprint = moving && !this.evade && this.stamina > .01 &&
@@ -291,24 +331,36 @@ export class Game {
       p.addScaledVector(motion, 1 / steps)
       this.map.resolve(p, .345)
     }
-    if (moving) this.bob += distance * 2.54
+    if (moving) {
+      this.bob += distance * 2.54
+      this.stepRipple -= dt
+      if (this.sprint && this.stepRipple <= 0) {
+        this.stepRipple = 0.28
+        this.g.addRipple(p.x, p.z, 1.25, 0.55)
+      }
+    }
     p.y = 1.59 + (moving ? Math.sin(2 * this.bob) * .026 : Math.sin(this.timer * 2) * .008) - dodge * .28
-    this.view.update(dt, a, p, this.horde.list, this.sprint, dodge, this.fx.smoke)
+    this.view.update(dt, a, p, this.horde.list, this.sprint, dodge, this.fx.smoke, moving, this.bob, this.strafe)
     return { moving, dodge }
   }
-  private damage(e: Enemy, amount: number, at: T.Vector3, indirect = false) {
+  private damage(e: Enemy, amount: number, at: T.Vector3, indirect = false, critical = false) {
     if (e.dead) return
     e.hp -= amount
     if (!indirect) {
-      this.hitmark = 0.132
+      this.hitmark = 0.145
+      if (critical) this.critmark = 0.2
       e.hit = 1
+      e.hitHead = critical
+      const lateral = Math.cos(e.angle) * dir.x - Math.sin(e.angle) * dir.z
+      e.hitSide = Math.abs(lateral) > 0.12 ? Math.sign(lateral) : (e.hitSide > 0 ? -1 : 1)
       const force = (this.slot === 1 ? 2.7 : 3.7) / e.scale
       e.impulse.addScaledVector(dir, force).setY(0).clampLength(0, 9)
-      this.freeze = Math.max(this.freeze, e.hp <= 0 ? .058 : .025)
-      this.fx.burst(at, 0xff2751, 8, 4.7)
+      this.freeze = Math.max(this.freeze, e.hp <= 0 ? .058 : critical ? .035 : .025)
+      this.fx.impact(at, critical ? 'headshot' : 'body')
     }
     if (e.hp > 0) return
     e.dead = 0.001
+    e.knockedBack = critical || this.slot === 1 || Math.random() < 0.45
     this.kills++
     if (this.kills === 2) this.audio.payoff()
     this.streak = this.timer - this.lastKill < 3.25 ? this.streak + 1 : 1
@@ -318,7 +370,7 @@ export class Game {
       const cry = this.streak >= 5 ? 'HOLD FAST, KL!' : this.streak >= 3 ? 'ON FIRE!' : 'NICE!'
       this.announce(cry + '  ×' + this.streak, 1.11, 'var(--ice)')
     }
-    this.fx.burst(at, 0xff3352, 16, 4.5)
+    this.fx.impact(at, 'kill')
     if (this.kills % 3 === 0) this.fx.drop(e.pos, false)
     else if (this.kills % 4 === 0 || (this.hp < 50 && Math.random() < 0.25)) this.fx.drop(e.pos, true)
   }
@@ -336,6 +388,7 @@ export class Game {
     }
     ray.setFromCamera(this.input.aim, this.g.camera)
     this.mag[s]--
+    this.triggerAnim('mag')
     this.cooldown = gun.cooldown + (this.input.firing ? this.cooldown : 0)
     this.audio.shot(s)
     this.view.kick([.31, .81, .2][s])
@@ -387,8 +440,10 @@ export class Game {
       this.fx.trace(impact, s === 1)
       if (victim) {
         hit = true
-        this.damage(victim, gun.damage * (critical ? 2.32 : 1), impact)
-      } else if (distance < 72) this.fx.burst(impact, 0xffc449, 4)
+        this.damage(victim, gun.damage * (critical ? 2.32 : 1), impact, false, critical)
+      } else if (distance < 72) {
+        this.fx.impact(impact, impact.y < 0.22 ? 'water' : 'surface')
+      }
     }
     if (hit) this.audio.impact()
   }
@@ -414,9 +469,14 @@ export class Game {
         this.map.resolve(e.pos, .31)
         e.impulse.multiplyScalar(drag)
       }
+      e.spawnAge += dt
       e.hit = tick(e.hit, dt * 5.8)
       if (e.dead) {
         e.dead += dt
+        if (!e.splashed && collapsePose(e.dead, e.fallen).hitGround) {
+          e.splashed = true
+          this.fx.impact(e.pos, 'water')
+        }
         continue
       }
       const range = from(e.pos, p)
@@ -429,13 +489,18 @@ export class Game {
         if (e.dead) continue
       }
       this.map.direction(e.pos, p, dir)
-      e.angle = Math.atan2(dir.x, dir.z)
+      const targetAngle = Math.atan2(dir.x, dir.z)
+      e.angle = e.spawnAge < 0.08 ? targetAngle : dampAngle(e.angle, targetAngle, 10.5, dt)
       const pace = e.speed * (1 - e.hit * .92) * (e.attack > recovery ? .29 : 1)
       e.phase += dt * (range > 1.22 ? 2.98 * pace : 2.3)
       if (range > 0.95 * e.scale) e.pos.addScaledVector(dir, dt * pace)
       if (range < 1.38 * e.scale && e.attack === 0) {
         e.attack = recovery + windup[e.kind]
         this.audio.warn(-Math.sin(e.angle - this.input.yaw), e.kind)
+      }
+      if (before > recovery && e.attack <= recovery && e.kind === 2 && range < 5) {
+        this.g.addRipple(e.pos.x, e.pos.z, 2.2, 0.7)
+        if (range < 3.4) this.view.kick(0.28)
       }
       if (before > recovery && e.attack <= recovery && range < 1.58 * e.scale &&
         this.hurt < .18 && this.evade <= .04 && e.hit < .42) {
@@ -518,6 +583,17 @@ export class Game {
     radar.lineTo(-90, -130)
     radar.lineTo(90, -130)
     radar.fill()
+    // Rotating live monsoon radar sweep beam
+    const sweep = (this.timer * 1.65) % p2
+    const sweepGrad = radar.createRadialGradient(0, 0, 8, 0, 0, 128)
+    sweepGrad.addColorStop(0, '#5df5ff08')
+    sweepGrad.addColorStop(1, '#5df5ff36')
+    radar.fillStyle = sweepGrad
+    radar.beginPath()
+    radar.moveTo(0, 0)
+    radar.arc(0, 0, 128, sweep - 0.55, sweep)
+    radar.closePath()
+    radar.fill()
     radar.rotate(this.input.yaw)
     radar.fillStyle = '#9baac336'
     for (const b of this.map.blocks)
@@ -536,10 +612,11 @@ export class Game {
     if (this.rescue.left) {
       const scale = Math.min(6, 115 / from(this.beacon, p))
       radar.translate((this.beacon.x - p.x) * scale, (this.beacon.z - p.z) * scale)
+      const pulseR = rescueRadius * 6 * (0.94 + 0.1 * Math.sin(this.timer * 5.2))
       radar.strokeStyle = '#ffd457'
       radar.lineWidth = 4
       radar.beginPath()
-      radar.arc(0, 0, rescueRadius * 6, 0, p2)
+      radar.arc(0, 0, pulseR, 0, p2)
       radar.moveTo(-7, 0)
       radar.lineTo(7, 0)
       radar.moveTo(0, -7)
@@ -599,16 +676,23 @@ export class Game {
     $('weaponName').textContent = guns[s].name
     $('mag').textContent = pad(this.mag[s])
     $('reserve').textContent = pad(this.reserve[s])
-    $('weaponAction').textContent = this.reloading
+    const actionEl = $('weaponAction')
+    actionEl.textContent = this.reloading
       ? 'Reloading'
       : !this.mag[s]
         ? this.reserve[s]
           ? 'R  /  Reload'
           : 'Out of ammo'
         : ''
+    actionEl.classList.toggle('reloading', this.reloading > 0)
+    if (this.reloading > 0) {
+      actionEl.style.setProperty('--reload-progress', String(1 - this.reloading / guns[s].reload))
+    }
     $('damage').style.opacity = String(this.hurt)
     $('hud').classList.toggle('evading', this.evade > .05)
+    $('aim').style.setProperty('--spread', this.spread.toFixed(1) + 'px')
     $('aim').classList.toggle('hit', this.hitmark > 0)
+    $('aim').classList.toggle('crit', this.critmark > 0)
     $('message').style.opacity = String(Math.min(1, this.message * 3))
     $('pickup').style.opacity = String(Math.min(1, this.loot * 4))
     $('hint').textContent = this.hint()
@@ -626,6 +710,9 @@ export class Game {
     if (this.input.free) return 'Click to shoot  •  Right-drag to turn  •  Q dodge'
     return 'WASD move  •  Q dodge  •  V camera  •  R reload'
   }
+  afterDraw(cb: () => void) {
+    this.g.afterDraw(cb)
+  }
   frame(dt: number, lightning: number) {
     if (this.done) return
     // Spend the freeze only on simulation time. Input events stay buffered.
@@ -638,6 +725,7 @@ export class Game {
     this.loot = tick(this.loot, dt)
     this.priority = tick(this.priority, dt)
     this.hitmark = tick(this.hitmark, dt)
+    this.critmark = tick(this.critmark, dt)
     this.hurt = tick(this.hurt, dt * 1.76)
     this.cooldown = Math.max(-0.04, this.cooldown - dt)
     this.switching = tick(this.switching, dt * 5)
@@ -648,10 +736,17 @@ export class Game {
           n = Math.min(guns[s].size - this.mag[s], this.reserve[s])
         this.reserve[s] -= n
         this.mag[s] += n
+        this.triggerAnim('mag')
       }
     }
     this.dodge(dt)
     const { moving, dodge } = this.move(dt)
+    const targetSpread =
+      (this.slot === 1 ? 5.5 : 0) +
+      this.fx.smoke * (this.slot === 1 ? 12 : 6.5) +
+      (this.sprint ? 7 : moving ? 3 : 0) +
+      dodge * 9
+    this.spread = T.MathUtils.damp(this.spread, targetSpread, 15, dt)
     this.checkRescue(dt)
     const a = this.input
     if (a.tapped) this.fireRequest = .15
@@ -663,6 +758,7 @@ export class Game {
     } else this.cooldown = Math.max(0, this.cooldown)
     a.tapped = false
     this.enemies(this.freeze > 0 ? 0 : dt)
+    this.g.stepRipples(dt)
     const env = this.g.effects
     env.clock.value = this.timer
     env.storm.value = Math.max(lightning, this.storm.update(dt, this.timer, this.rescue, this.position))
@@ -672,14 +768,42 @@ export class Game {
     this.horde.update()
     const reveal = !this.view.firstPerson && this.horde.list.some(e =>
       !e.dead && canCounter(e.attack) && coatBlocks(this.g.camera.position, this.position, e.torso))
+    const reloadRatio = this.reloading > 0 ? this.reloading / guns[this.slot].reload : 0
+    if (dt > 0.0001) {
+      this.yawRate = (a.yaw - this.lastYaw) / dt
+      this.pitchRate = (a.pitch - this.lastPitch) / dt
+    } else {
+      this.yawRate = this.pitchRate = 0
+    }
+    this.lastYaw = a.yaw
+    this.lastPitch = a.pitch
+    const pump = this.slot === 1 && this.reloading <= 0 ? shotgunPumpPhase(this.cooldown, guns[1].cooldown) : 0
+    const lowHp = Math.max(0, (40 - this.hp) / 40)
     this.fx.update(dt, {
       slot: this.slot, eye: this.position, yaw: a.yaw, pitch: a.pitch, bob: this.bob,
       moving, sprint: this.sprint, dodge, injury: this.hurt, firstPerson: this.view.firstPerson, reveal,
-      reload: Math.sin((Math.PI * this.reloading) / guns[this.slot].reload),
+      reload: Math.sin(Math.PI * reloadRatio),
+      reloadRatio,
       switching: this.switching,
+      strafe: this.strafe,
+      moveForward: this.moveForward,
+      dashLocalX: this.dashLocalX,
+      dashLocalZ: this.dashLocalZ,
+      pump,
+      lowHp,
+      yawRate: this.yawRate,
+      pitchRate: this.pitchRate,
+    })
+    const postFx = computePostFxState({
+      hurt: this.hurt,
+      evade: dodge,
+      storm: env.storm.value,
+      recoil: this.fx.smoke,
+      sprint: this.sprint,
+      firstPerson: this.view.firstPerson,
     })
     this.hud()
-    this.g.render(this.view.firstPerson, a.aim)
+    this.g.render(this.view.firstPerson, a.aim, postFx)
     if (!this.hp) {
       this.done = true
       this.onDeath()

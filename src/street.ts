@@ -1,7 +1,9 @@
 import * as T from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { canvasMap, rgb, seeded, tint, transform, vec } from './assets'
 import { Graphics } from './graphics'
 import { worldVert } from './shaders'
+import { monorailPosition } from './anim-math'
 
 export type Block = { x: number; z: number; w: number; d: number }
 type Batch = { geo: T.BufferGeometry; mat: T.Material; locations: T.Matrix4[]; colors: T.Color[] }
@@ -31,12 +33,16 @@ export class Street {
   private signs = new Map<string, T.ShaderMaterial>()
   private fire: T.Mesh[] = []
   private strike: T.Mesh
+  private wasStorm = false
   private embers: T.Points
+  private steam: T.InstancedMesh
   private cityGlow: T.InstancedMesh
+  private monorail: T.Group
   constructor(private gfx: Graphics) {
     this.buildCity()
     this.buildSkyline()
     this.buildTraffic()
+    this.monorail = this.buildMonorail()
     for (const [key, b] of this.batches) {
       const mesh = new T.InstancedMesh(b.geo, b.mat, b.locations.length)
       b.locations.forEach((m, i) => {
@@ -76,26 +82,48 @@ export class Street {
     }
     this.cityGlow = this.glows()
     this.strike = this.lightning()
+    this.steam = this.steamVents()
     const sparks = new T.BufferGeometry()
     const pts = []
+    const sparkSeeds = []
     for (const f of this.fire) {
-      for (let i = 0; i < 87; i++)
-        pts.push(f.position.x + rand() * 2 - 1, rand() * 3, f.position.z + rand() * 2 - 1)
+      for (let i = 0; i < 110; i++) {
+        pts.push(f.position.x + rand() * 2.2 - 1.1, rand() * 3.4, f.position.z + rand() * 2.2 - 1.1)
+        sparkSeeds.push(rand())
+      }
     }
     sparks.setAttribute('position', new T.Float32BufferAttribute(pts, 3))
+    sparks.setAttribute('seed', new T.Float32BufferAttribute(sparkSeeds, 1))
     this.embers = new T.Points(
       sparks,
       new T.ShaderMaterial({
         vertexShader: `uniform float clock;
+      attribute float seed;
+      varying float vAge;
+      varying float vSeed;
       void main(){
          vec3 p=position;
-         float age=fract(clock*.62+p.y);
-         p.y=1.+age*3.6;p.x-=age*(1.38+sin(clock*6.+p.z)*.32);
+         float age=fract(clock*(.48+.36*seed)+p.y*.5);
+         vAge=age; vSeed=seed;
+         p.y=.85+age*(3.8+seed*2.2);
+         p.x-=age*(1.5+sin(clock*5.5+p.z+seed*12.)*.45);
+         p.z+=cos(clock*4.2+seed*20.)*age*.38;
          vec4 mv=modelViewMatrix*vec4(p,1.);
          gl_Position=projectionMatrix*mv;
-         gl_PointSize=clamp(48./-mv.z,1.,6.)*(1.-age);
+         gl_PointSize=clamp((64.+seed*32.)/-mv.z,1.5,9.)*(1.-age*.82);
       }`,
-        fragmentShader: `void main(){gl_FragColor=vec4(1.,.33,.038,.97);}`,
+        fragmentShader: `varying float vAge;
+      varying float vSeed;
+      void main(){
+         vec2 c=gl_PointCoord-.5;
+         float d=dot(c,c);
+         if(d>.25) discard;
+         float core=exp(-d*14.);
+         float glow=smoothstep(.25,0.,d);
+         vec3 hot=mix(vec3(1.9,1.25,.35),vec3(1.25,.28,.04),smoothstep(0.,.75,vAge));
+         float pulse=.75+.25*sin(vSeed*40.+vAge*18.);
+         gl_FragColor=vec4(hot*(core*1.6+glow*.65)*pulse,(1.-vAge)*glow);
+      }`,
         uniforms: gfx.effects,
         transparent: true,
         blending: T.AdditiveBlending,
@@ -166,6 +194,15 @@ export class Street {
           mv.xy+=position.xy*vec2(instanceMatrix[0][0],instanceMatrix[1][1]);
           colorOut=instanceColor;
           if(mode==1.)colorOut*=.9+.11*sin(23.*clock)+.078*cos(17.*clock);
+          if(mode==3.){
+            float phase=fract(clock*1.45+instanceMatrix[3].z*.07);
+            float blink=smoothstep(0.,.06,phase)*(1.-smoothstep(.38,.46,phase));
+            colorOut*=blink*1.45;
+          }
+          if(mode==4.){
+            float pulse=.22+.78*pow(.5+.5*sin(clock*2.2+instanceMatrix[3].x*.15),3.);
+            colorOut*=pulse*1.35;
+          }
           gl_Position=projectionMatrix*mv;
         }`,
         fragmentShader: `
@@ -255,11 +292,13 @@ export class Street {
         void main(){
           float flicker=sin(clock*18.+wp.z*.64);
           float blink=sin(clock*3.+floor(wp.z*.21));
+          float scan=.94+.06*sin(vUv.y*120.-clock*6.);
+          float hum=.96+.04*sin(clock*11.+wp.z*1.7);
           float d=length(cameraPosition-wp);
           vec3 col=texture2D(signage,vUv).rgb;
-          col*=blink>.958&&flicker>.2?.19:1.04;
+          col*=(blink>.958&&flicker>.2?.19:1.08)*scan*hum;
           col=mix(col,vec3(.064,.21,.26),smoothstep(8.,70.,d));
-          gl_FragColor=vec4(col*col*2.36,1.);
+          gl_FragColor=vec4(col*col*2.52,1.);
         }`,
         uniforms: { ...this.gfx.effects, signage: { value: map } },
         side: T.DoubleSide,
@@ -302,7 +341,7 @@ export class Street {
       fragmentShader: `
         varying vec3 wp, source;
         uniform sampler2D clouds;
-        uniform float clock;
+        uniform float clock, storm;
         void main(){
           vec3 ray=normalize(wp-cameraPosition);
           vec3 p=wp-source;
@@ -315,8 +354,10 @@ export class Street {
             float profile=1.-smoothstep(.0,rad,length(p.xz));
             density+=profile*step(.0,h)*(1.-smoothstep(5.,7.37,h))/(.42+.16*h*h);
           }
-          float noise=texture2D(clouds,(wp.xy+wp.zy)*.079+clock*vec2(.013,.045)).r;
-          gl_FragColor=vec4(vec3(.23,.65,1.),density*(.063+.072*noise));
+          float noise=texture2D(clouds,(wp.xy+wp.zy)*.079+clock*vec2(.018,.055)).r;
+          float rainSpark=texture2D(clouds,vec2(wp.x*.35+wp.z*.25,wp.y*.18+clock*.95)).r;
+          vec3 shaftCol=vec3(.24,.68,1.08)+storm*vec3(.18,.28,.36);
+          gl_FragColor=vec4(shaftCol,density*(.068+.082*noise+.04*rainSpark));
         }`,
       transparent: true, depthWrite: false, blending: T.AdditiveBlending,
     })
@@ -395,8 +436,21 @@ export class Street {
       for (const y of [4.71, 5.53]) this.box(9.79, y, z, 2, .1, .12, '#535668')
       this.box(8.63, 6, z, 3.31, .073, .11, '#535668', 0, 0, .25)
     }
-    // Sagging lines over the avenue
-    const wire = new T.MeshBasicMaterial({ color: 0x0b101b })
+    // Sagging lines over the avenue swaying gently in monsoon wind gusts
+    const wire = new T.ShaderMaterial({
+      uniforms: this.gfx.effects,
+      vertexShader: /* glsl */ `
+        uniform float clock;
+        void main(){
+          vec3 p=position;
+          float span=1.-smoothstep(0.,10.,abs(p.x));
+          float gust=sin(clock*2.4+p.z*.38)*0.19+sin(clock*5.1+p.z*.7)*0.05;
+          p.z+=gust*span;
+          p.y+=abs(gust)*0.12*span;
+          gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.);
+        }`,
+      fragmentShader: `void main(){gl_FragColor=vec4(.043,.063,.106,1.);}`,
+    })
     for (let i = 0; i < 9; i++) {
       const z = i * 14 - 51
       if (z > -54 && z < 22) continue
@@ -460,6 +514,7 @@ export class Street {
       tube(x, 50.6, -99, 0.09, 4.88, '#afffff', 1)
       tube(x, 53.1, -99, 0.16, 0.37, pink, 1)
       this.glow(x, 45, -97, 7, 29, '#2efaff', 0.71)
+      this.glow(x, 53.4, -98.5, 4.4, 4.4, '#ff2658', 0.92, 4)
     }
     this.box(0, 23, -99, 11, 1.1, 1.2, '#173746')
     this.box(0, 23.47, -99, 11, 0.51, 1.3, '#82edff', 1)
@@ -470,6 +525,7 @@ export class Street {
     tube(-22, 37, -88, 0.57, 6, '#bdadcf', 1)
     tube(-22, 41, -88, 0.141, 6, '#ff88b2', 1)
     this.glow(-22, 33, -85, 13, 8, pink, 0.52)
+    this.glow(-22, 44.3, -87.5, 4.2, 4.2, '#ff2658', 0.92, 4)
   }
   private buildTraffic() {
     for (const [x, z, yaw] of [
@@ -497,6 +553,17 @@ export class Street {
           '#97eaff',
           0.6,
         )
+        // Blinking amber double-signal hazard flashers on stalled Myvis
+        this.glow(
+          x + Math.sin(yaw) * 1.9 + Math.cos(yaw) * s * 0.72,
+          0.86,
+          z + Math.cos(yaw) * 1.9 - Math.sin(yaw) * s * 0.72,
+          1.15,
+          1.15,
+          '#ff9b1a',
+          0.68,
+          3,
+        )
       }
     }
     this.instance('rapidkl', transform(-5.57, -0.12, -11.36, 0.124, 1, 1, 1, 0, -0.112))
@@ -512,12 +579,97 @@ export class Street {
     ]) {
       this.instance('barricade', transform(x, 0, z, yaw))
       this.blocks.push({ x, z, w: 1.16, d: 0.26 + Math.abs(Math.sin(yaw)) })
+      for (const s of [-1, 1]) {
+        this.glow(x + Math.cos(yaw) * s * 0.88, 1.32, z - Math.sin(yaw) * s * 0.88, 1.3, 1.3, '#ffaa24', 0.62, 3)
+      }
     }
     for (const z of [-41, 40])
       for (let j = -3; j <= 3; j++) this.instance('barricade', transform(j * 2.55, 0, z))
     this.burn(5.03, 1.95, 5.52, 1.64)
     this.burn(-5.31, 2.6, -7.68, 2.5)
     this.burn(-4.44, 1.9, 29.32, 1.69)
+  }
+  private buildMonorail() {
+    const group = new T.Group()
+    const parts: T.BufferGeometry[] = []
+    const addPart = (
+      x: number,
+      y: number,
+      z: number,
+      w: number,
+      h: number,
+      d: number,
+      hex: string,
+      lit = 0,
+    ) => {
+      const g = new T.BoxGeometry(w, h, d)
+      g.translate(x, y, z)
+      parts.push(tint(g, rgb(hex), lit))
+    }
+    // Articulated 2-car elevated Chow Kit Monorail with illuminated windows & neon trim
+    for (const carZ of [-6.15, 6.15]) {
+      addPart(0, 1.15, carZ, 2.56, 2.15, 11.4, '#1b2638')
+      addPart(0, 2.32, carZ, 2.24, 0.28, 10.6, '#27364c')
+      addPart(0, 2.54, carZ, 1.35, 0.22, 4.2, '#3a4961')
+      addPart(0, -0.05, carZ, 2.62, 0.42, 11.1, '#101824')
+      // Bright cyan and magenta RapidKL accent stripes along both flanks
+      addPart(0, 0.52, carZ, 2.64, 0.14, 11.2, aqua, 1)
+      addPart(0, 0.34, carZ, 2.63, 0.08, 11.2, pink, 1)
+      // Glowing warm passenger windows along each car flank
+      for (let w = -4; w <= 4; w++) {
+        if (w === 0) continue
+        addPart(0, 1.38, carZ + w * 1.18, 2.62, 0.78, 0.86, '#ffeac0', 1)
+      }
+      // Door glass panels
+      addPart(0, 1.18, carZ, 2.61, 1.32, 1.05, '#7deeff', 1)
+    }
+    // Flexible dark coupler gangway between cars
+    addPart(0, 1.1, 0, 2.08, 1.92, 1.1, '#0d131d')
+    // Front (+Z) headlights & windshield; Rear (-Z) taillights & windshield
+    addPart(0, 1.48, 11.88, 2.1, 0.88, 0.12, '#7ce8ff', 1)
+    addPart(0, 1.48, -11.88, 2.1, 0.88, 0.12, '#5a3048', 0)
+    for (const sx of [-0.78, 0.78]) {
+      addPart(sx, 0.62, 11.9, 0.46, 0.24, 0.14, '#e6fdff', 1)
+      addPart(sx, 0.62, -11.9, 0.46, 0.24, 0.14, '#ff1c54', 1)
+    }
+    const trainMesh = new T.Mesh(mergeGeometries(parts), this.gfx.cityMat)
+    trainMesh.castShadow = false
+    group.add(trainMesh)
+
+    // Additive volumetric headlight and taillight flares
+    const glowTex = canvasMap(128, 128, (c) => {
+      const grad = c.createRadialGradient(64, 64, 0, 64, 64, 64)
+      grad.addColorStop(0, '#ffffff')
+      grad.addColorStop(0.28, '#ffffffbb')
+      grad.addColorStop(1, '#ffffff00')
+      c.fillStyle = grad
+      c.fillRect(0, 0, 128, 128)
+    })
+    const makeFlare = (color: number, x: number, y: number, z: number, sx: number, sy: number) => {
+      const sp = new T.Sprite(
+        new T.SpriteMaterial({
+          map: glowTex,
+          color,
+          transparent: true,
+          opacity: 0.82,
+          blending: T.AdditiveBlending,
+          depthWrite: false,
+        }),
+      )
+      sp.position.set(x, y, z)
+      sp.scale.set(sx, sy, 1)
+      sp.renderOrder = 7
+      group.add(sp)
+    }
+    makeFlare(0x7ff6ff, -0.78, 0.62, 12.1, 4.2, 2.4)
+    makeFlare(0x7ff6ff, 0.78, 0.62, 12.1, 4.2, 2.4)
+    makeFlare(0xff2055, -0.78, 0.62, -12.1, 3.6, 2.2)
+    makeFlare(0xff2055, 0.78, 0.62, -12.1, 3.6, 2.2)
+
+    group.position.set(-5.87, 9.65, -120)
+    group.visible = false
+    this.gfx.scene.add(group)
+    return group
   }
   private burn(x: number, y: number, z: number, r: number) {
     const f = new T.Mesh(
@@ -534,12 +686,15 @@ export class Street {
         varying vec2 vUv;
         void main(){
           vec2 p=vUv;
-          vec2 t=vec2(p.x*.67,p.y*.44-clock*.29);
-          float n=texture2D(clouds,t).r*.7+texture2D(clouds,2.3*t-clock*.23).r*.3;
-          float b=n+.39-p.y*.73-abs(p.x-.61+p.y*.25)*1.63;
-          vec3 col=mix(vec3(.96,.089,.002),vec3(1.,.65,.092),smoothstep(.15,.44,b));
-          col+=vec3(.27,.35,.61)*smoothstep(.43,.77,b);
-          gl_FragColor=vec4(col*col*3.14,smoothstep(.06,.23,b)*(1.-smoothstep(.73,1.,p.y))*smoothstep(0.,.23,p.y));
+          vec2 t=vec2(p.x*.64,p.y*.42-clock*.34);
+          float n=texture2D(clouds,t).r*.62+texture2D(clouds,2.35*t+vec2(.14,-clock*.28)).r*.38;
+          float sway=sin(clock*5.5+p.y*7.)*.045*p.y;
+          float b=n+.41-p.y*.74-abs(p.x-.58+p.y*.22+sway)*1.58;
+          vec3 col=mix(vec3(.98,.11,.008),vec3(1.12,.68,.11),smoothstep(.14,.42,b));
+          col=mix(col,vec3(1.5,1.28,.75),smoothstep(.48,.76,b));
+          col+=vec3(.18,.26,.48)*smoothstep(.58,.86,b);
+          float alpha=smoothstep(.05,.22,b)*(1.-smoothstep(.72,1.,p.y))*smoothstep(0.,.22,p.y);
+          gl_FragColor=vec4(col*col*3.25,alpha);
         }`,
       }),
     )
@@ -547,9 +702,73 @@ export class Street {
     f.position.set(x, y, z)
     this.fire.push(f)
     this.gfx.scene.add(f)
-    this.glow(x, y - 0.5, z + 0.33, r * 4.4, r * 4.6, '#ff4a0b', 0.85, 1)
-    this.glow(x, y - 0.61, z + 0.14, r * 2.84, r * 2.19, '#ff730b', 0.85, 1)
-    this.glow(x - 0.91, y + 2.28, z, r * 4.2, r * 6.1, '#d8590f', 0.68, 2)
+    this.glow(x, y - 0.5, z + 0.33, r * 4.6, r * 4.8, '#ff4a0b', 0.9, 1)
+    this.glow(x, y - 0.61, z + 0.14, r * 2.95, r * 2.3, '#ff7a14', 0.92, 1)
+    this.glow(x - 0.91, y + 2.35, z, r * 4.5, r * 6.5, '#d8590f', 0.72, 2)
+  }
+  private steamVents() {
+    const vents: [number, number, number, number, number, string][] = [
+      [-6.8, 1.35, 11.2, 3.2, 4.4, '#38c8df'],
+      [6.8, 1.35, 15.3, 3.4, 4.2, '#ff8d3a'],
+      [-6.8, 1.35, -14.8, 3.5, 4.6, '#ff3568'],
+      [6.8, 1.35, -3.5, 3.1, 4.1, '#43d8f0'],
+      [-6.6, 1.35, 22.8, 3.2, 4.3, '#ff9438'],
+      [6.7, 1.35, -22.2, 3.5, 4.6, '#38c8df'],
+      [-2.1, 0.95, 2.5, 4.2, 2.8, '#46b8d4'],
+      [2.4, 0.95, -17.5, 4.4, 2.9, '#3ca8cc'],
+    ]
+    const geo = new T.PlaneGeometry()
+    const seeds = new Float32Array(vents.length)
+    for (let i = 0; i < vents.length; i++) seeds[i] = i * 1.73 + 0.31
+    geo.setAttribute('seed', new T.InstancedBufferAttribute(seeds, 1))
+    const mesh = new T.InstancedMesh(
+      geo,
+      new T.ShaderMaterial({
+        uniforms: this.gfx.effects,
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          varying vec3 vColor;
+          varying float vSeed;
+          attribute float seed;
+          void main(){
+            vUv=uv;
+            vSeed=seed;
+            vColor=instanceColor;
+            vec4 mv=viewMatrix*instanceMatrix[3];
+            mv.xy+=position.xy*vec2(instanceMatrix[0][0],instanceMatrix[1][1]);
+            gl_Position=projectionMatrix*mv;
+          }`,
+        fragmentShader: /* glsl */ `
+          varying vec2 vUv;
+          varying vec3 vColor;
+          varying float vSeed;
+          uniform sampler2D clouds;
+          uniform float clock, storm;
+          void main(){
+            vec2 p=vUv;
+            float drift=clock*.14+vSeed;
+            float n1=texture2D(clouds,vec2(p.x*.65+sin(clock*.4+vSeed)*.08,p.y*.55-drift)).r;
+            float n2=texture2D(clouds,vec2(p.x*1.3-clock*.04,p.y*1.1-drift*1.45)).r;
+            float plume=(n1*.62+n2*.38);
+            float radial=1.-smoothstep(.08,.5,abs(p.x-.5)+p.y*.16);
+            float vertical=smoothstep(0.,.28,p.y)*(1.-smoothstep(.45,1.,p.y));
+            float a=plume*radial*vertical*(.19+storm*.12);
+            gl_FragColor=vec4((vColor+storm*vec3(.32,.48,.62))*plume,a);
+          }`,
+        transparent: true,
+        depthWrite: false,
+        blending: T.AdditiveBlending,
+      }),
+      vents.length,
+    )
+    vents.forEach(([x, y, z, w, h, col], i) => {
+      mesh.setMatrixAt(i, transform(x, y, z, 0, w, h, 1))
+      mesh.setColorAt(i, rgb(col))
+    })
+    mesh.frustumCulled = false
+    mesh.renderOrder = 6
+    this.gfx.scene.add(mesh)
+    return mesh
   }
   private lightning() {
     const bolt = canvasMap(1024, 1536, (c) => {
@@ -561,24 +780,25 @@ export class Street {
           x += rand() * 38 - 19 + dx
           y += rand() * 22
           c.lineTo(x, y)
-          if (rand() < 0.082 && w > 1.6) fork.push([x, y])
+          if (rand() < 0.088 && w > 1.5) fork.push([x, y])
         }
-        c.strokeStyle = '#e5ffff'
-        c.shadowColor = '#68e7ff'
+        c.strokeStyle = '#eeffff'
+        c.shadowColor = '#6beaff'
         c.lineWidth = w
-        for (const blur of [44, 17, 6]) {
+        for (const blur of [52, 22, 8]) {
           c.shadowBlur = blur
           c.stroke()
         }
-        for (const [fx, fy] of fork) branch(fx, fy, w * 0.39, len * 0.26, rand() * 21 - 10)
+        for (const [fx, fy] of fork) branch(fx, fy, w * 0.42, len * 0.28, rand() * 24 - 12)
       }
-      branch(410, -8, 3.67, 135, 0.65)
+      branch(410, -8, 4.1, 138, 0.65)
+      branch(640, -10, 2.4, 92, -0.55)
     })
     const m = new T.Mesh(
       plane,
       new T.MeshBasicMaterial({
         map: bolt,
-        color: new T.Color(3.4, 4.1, 5.6),
+        color: new T.Color(3.8, 4.5, 6.2),
         transparent: true,
         blending: T.AdditiveBlending,
         depthWrite: false,
@@ -586,7 +806,7 @@ export class Street {
       }),
     )
     m.position.set(-10, 54, -112)
-    m.scale.set(68, 102, 1)
+    m.scale.set(74, 108, 1)
     this.gfx.scene.add(m)
     return m
   }
@@ -595,11 +815,26 @@ export class Street {
     const d = vec(-Math.sin(camera.rotation.y), 0, -Math.cos(camera.rotation.y))
     const limit = Math.tan((camera.fov * Math.PI) / 360) * camera.aspect + 0.25 + Math.abs(camera.rotation.x)
     for (const cull of this.cullers) cull(camera.position, d, limit, high)
+    const stormActive = effects.storm.value > 0.03
+    if (stormActive && !this.wasStorm) {
+      // Shift and flip distant lightning strike across the KL skyline per thunderclap
+      this.strike.position.x = -34 + Math.random() * 68
+      this.strike.scale.x = (Math.random() < 0.5 ? -1 : 1) * (66 + Math.random() * 24)
+    }
+    this.wasStorm = stormActive
     this.strike.visible = effects.storm.value > 0
-    ;(this.strike.material as T.MeshBasicMaterial).opacity = Math.min(1, effects.storm.value * 7.6)
+    ;(this.strike.material as T.MeshBasicMaterial).opacity = Math.min(1, effects.storm.value * 8.2)
     for (const f of this.fire)
       f.rotation.y = Math.atan2(camera.position.x - f.position.x, camera.position.z - f.position.z)
+    // Glide elevated Chow Kit Monorail smoothly along the overhead guideway
+    const rail = monorailPosition(effects.clock.value + 4.1, 16)
+    this.monorail.visible = rail.visible
+    if (rail.visible) {
+      this.monorail.position.set(-5.87, 9.65 + Math.sin(effects.clock.value * 11) * 0.018, rail.z)
+      this.monorail.rotation.y = rail.direction > 0 ? 0 : pi
+    }
     this.embers.visible = high
+    this.steam.visible = high
     this.cityGlow.visible = true
   }
 }
